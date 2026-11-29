@@ -129,3 +129,60 @@ def load_pad(trange, probe='b', datatype='peeb', emin=20.0, emax=300.0, pa_step=
     else:
         raise RuntimeError('no DSL magnetic field for this interval')
     return pitch_angle_distribution(dist, b.times, b.y, emin, emax, pa_step)
+
+def spin_average(times, values, t0, t1, interpolate=False):
+    """Average a time series over each spin [t0, t1). With interpolate=True, a spin with
+    no sample inside gets the value linearly interpolated at mid-spin; otherwise NaN."""
+    times = np.asarray(times, float)
+    values = np.asarray(values, float)
+    o = np.argsort(times, kind='stable')                 # np.interp needs increasing times
+    times, values = times[o], values[o]
+    out = np.full((len(t0),) + values.shape[1:], np.nan)
+    for i, (a, b) in enumerate(zip(t0, t1)):
+        m = (times >= a) & (times < b)
+        if m.any():
+            out[i] = values[m].mean(axis=0)
+        elif interpolate and len(times):
+            mid = 0.5 * (a + b)
+            if values.ndim == 1:
+                out[i] = np.interp(mid, times, values)
+            else:
+                out[i] = [np.interp(mid, times, values[:, k]) for k in range(values.shape[1])]
+    return out
+
+
+def pitch_angle_cube(dist, bhat):
+    """Pitch angle (deg) of every bin of every spin, (N, nE, nA). bhat: (N, 3) unit field per spin, DSL."""
+    v = particle_directions(dist['theta'], dist['phi'])            # (N, nE, nA, 3)
+    c = np.einsum('neak,nk->nea', v, bhat)
+    return np.degrees(np.arccos(np.clip(c, -1, 1)))
+
+
+def correct_for_potential(dist, phi, k=1.5):
+    """E_amb = E_meas - e*phi; eflux_amb = eflux_meas * (E_amb/E_meas)^2 (Liouville);
+    bins with E_meas <= k*e*phi dropped. Returns a copy of dist; does not correct bending."""
+    P = np.asarray(phi, float)[:, None, None]
+    en, f = dist['energy'], dist['eflux']
+    with np.errstate(invalid='ignore', divide='ignore'):
+        e_amb = en - P
+        f_amb = f * (e_amb / en) ** 2
+    ok = en > k * P                                                  # False where phi is NaN
+    out = dict(dist)
+    out['energy'] = np.where(ok, e_amb, np.nan)
+    out['eflux'] = np.where(ok, f_amb, np.nan)
+    return out
+
+
+def pad_from_cube(alpha, eflux, energy, emin, emax, pa_step=22.5):
+    """Mean eflux in pitch-angle bins for one energy band, one row per spin. Returns (mids, pad)."""
+    edges = np.arange(0, 180 + pa_step, pa_step)
+    mids = edges[:-1] + pa_step / 2
+    use = (energy >= emin) & (energy <= emax) & np.isfinite(eflux) & np.isfinite(alpha)
+    pad = np.full((alpha.shape[0], len(mids)), np.nan)
+    for j in range(len(mids)):
+        hi = alpha <= edges[j + 1] if j == len(mids) - 1 else alpha < edges[j + 1]
+        sel = use & (alpha >= edges[j]) & hi
+        n = sel.sum(axis=(1, 2))
+        s = np.where(sel, eflux, 0).sum(axis=(1, 2))
+        pad[:, j] = np.where(n > 0, s / np.maximum(n, 1), np.nan)
+    return mids, pad
