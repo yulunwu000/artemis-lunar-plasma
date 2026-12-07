@@ -10,10 +10,13 @@ from .track import load_track
 from .particles import (read_esa_distribution, spin_average, pitch_angle_cube, correct_for_potential, pad_from_cube)
 
 
-def load_overview(trange, probe='b', monitor='c', datatype='peef', k_cut=1.5, use_pipeline=True, no_update=False):
+def load_overview(trange, probe='b', monitor='c', datatype='peef', k_cut=1.5, use_pipeline=True, no_update=False, pad=300.0, alt_cut=100.0, bg_alt_min=None):
     """Load and derive all variables for the overview figure. Returns a dict.
 
     trange       : [start, end] time strings
+    pad          : extra context loaded before and after trange (s)
+    alt_cut      : altitude (km) defining the core
+    bg_alt_min   : background and post-check windows must lie above this altitude (km), defaults to alt_cut
     datatype     : 'peef' (full) or 'peeb' (burst) electron distributions
     k_cut        : photoelectron cut for the potential correction, in units of e*phi
     use_pipeline : also run analyse_pass for |dB|, |SVM| and the THC time shift
@@ -22,6 +25,8 @@ def load_overview(trange, probe='b', monitor='c', datatype='peef', k_cut=1.5, us
     from pyspedas.projects import themis
 
     th, tc = f'th{probe}', f'th{monitor}'
+    core_req = trange
+    trange = [time_string(time_double(trange[0]) - pad), time_string(time_double(trange[1]) + pad)]
 
     # electrons, one 3D distribution per spin
     dist = read_esa_distribution(trange, probe, datatype, no_update)
@@ -50,14 +55,17 @@ def load_overview(trange, probe='b', monitor='c', datatype='peef', k_cut=1.5, us
     connected = rr * np.sqrt(np.clip(1 - br ** 2, 0, 1)) < R_M  #straight field line hits the surface
     threshold = np.sqrt(1 - (R_M / rr) ** 2)
 
+    # core: first and last spin below alt_cut (spin resolution from track)
+    low = trk['alt'] < alt_cut
+    core = (float(tm[low].min()), float(tm[low].max())) if low.any() else None
+
     # spacecraft potential, ion spectrogram, moments
-    themis.esa(trange=trange, probe=probe, time_clip=True, no_update=no_update,
-               varnames=[f'{th}_peer_sc_pot', f'{th}_peir_en_eflux', f'{th}_peir_density', f'{th}_peer_density'])
+    themis.esa(trange=trange, probe=probe, time_clip=True, no_update=no_update, varnames=[f'{th}_peer_sc_pot', f'{th}_peir_en_eflux', f'{th}_peir_density', f'{th}_peer_density'])
     pot = get_data(f'{th}_peer_sc_pot')
     phi = spin_average(pot.times, pot.y, t0, t1, interpolate=True)
     amb = correct_for_potential(dist, phi, k_cut)
 
-    ev = dict(trange=trange, probe=probe, monitor=monitor, datatype=datatype, k_cut=k_cut,
+    ev = dict(trange=trange, trange_core=core_req, core=core, alt_cut=alt_cut, pad=pad, probe=probe, monitor=monitor, datatype=datatype, k_cut=k_cut,
               t=tm, t0=t0, t1=t1, dist=dist, amb=amb, alpha=alpha, phi=phi, pot=pot,
               br=br, connected=connected, threshold=threshold,
               alt=trk['alt'], sza=trk['sza'], shadow=trk['shadow'],
@@ -71,7 +79,7 @@ def load_overview(trange, probe='b', monitor='c', datatype='peef', k_cut=1.5, us
     if use_pipeline:
         try:
             from .pipeline import analyse_pass
-            r = analyse_pass(ev['t_peri'], probe=probe, monitor=monitor, no_update=no_update)
+            r = analyse_pass(ev['t_peri'], probe=probe, monitor=monitor, no_update=no_update, bg_alt_min=alt_cut if bg_alt_min is None else bg_alt_min)
             near = np.abs(r['t'] - ev['t_peri']) < 300
             dB = np.linalg.norm(r['dB_enr'], axis=1)
             ev.update(pipeline=r, tau=float(r['summary']['bg_shift']),
@@ -95,6 +103,9 @@ def plot_overview(ev, title='', save=None, pa_step=22.5, bands=((100, 300), (10,
 
     ut = lambda t: mdates.date2num(pd.to_datetime(np.asarray(t, dtype=float), unit='s'))
     tm, dist, amb = ev['t'], ev['dist'], ev['amb']
+
+    t_lo, t_hi = time_double(ev['trange'][0]), time_double(ev['trange'][1])
+    visible = lambda w: w is not None and w[1] > t_lo and w[0] < t_hi #does interval overlap the plot?
 
     # measured electron spectrum (averaged over direction) on the first spin's energy table
     e0 = dist['energy'][0, :, 0]
@@ -122,6 +133,8 @@ def plot_overview(ev, title='', save=None, pa_step=22.5, bands=((100, 300), (10,
 
     # (0) altitude and solar zenith angle
     axs[0].plot(ut(tm), ev['alt'], 'k', lw=1)
+    axs[0].set_yscale('log')
+    axs[0].axhline(ev['alt_cut'], color='grey', ls='--', lw=0.8)
     ax2 = axs[0].twinx()
     ax2.plot(ut(tm), ev['sza'], 'C1', lw=1)
     ax2.set_ylabel('SZA (°)', color='C1', fontsize=8)
@@ -138,14 +151,18 @@ def plot_overview(ev, title='', save=None, pa_step=22.5, bands=((100, 300), (10,
     if ev['c'] is not None:
         axs[2].plot(ut(ev['c'].times + ev['tau']), np.linalg.norm(ev['c'].y, axis=1), 'k--', lw=0.7,
                     label='|B| upstream, shifted')
-    axs[1].legend(fontsize=7, ncol=4, loc='upper right')
-    axs[2].legend(fontsize=7, ncol=5, loc='upper right')
+    axs[1].legend(fontsize=7, ncol=2, loc='upper right', framealpha=0.8)
+    axs[2].legend(fontsize=7, ncol=3, loc='upper right', framealpha=0.8)
 
     # (3) measured lunar perturbation against the crustal model
     r = ev['pipeline']
     if r is not None:
         axs[3].plot(ut(r['t']), np.linalg.norm(r['dB_enr'], axis=1), 'k', lw=0.8, label='|ΔB| (measured − background)')
         axs[3].plot(ut(r['t']), np.linalg.norm(r['svm_enr'], axis=1), 'C1', lw=1.2, label='|SVM| (Tsunakawa)')
+        # background windows
+        for w, lab in ((r['fit']['window'], 'background fit window'), (r.get('post_window'), 'post-pass check window')):
+            if visible(w):
+                axs[3].axvspan(*ut([w[0], w[1]]), facecolor='none', edgecolor='C0', hatch='///', lw=0, alpha=0.6, label=lab)
         axs[3].legend(fontsize=7, loc='upper right')
     else:
         axs[3].text(0.5, 0.5, 'pipeline not run', transform=axs[3].transAxes, ha='center')
@@ -195,22 +212,32 @@ def plot_overview(ev, title='', save=None, pa_step=22.5, bands=((100, 300), (10,
         axs[10].plot(ut(ev['pot'].times), ev['pot'].y, 'k.-', ms=2, lw=0.8)
 
     # decoration
-    for ax, lab in zip(axs, labels):
-        ax.set_ylabel(lab, fontsize=8)
-    for ax, lab in zip(axs, labels):
+    lo, hi = ut([time_double(ev['trange'][0]), time_double(ev['trange'][1])])
+    core = ut(list(ev['core'])) if ev['core'] is not None else None
+    line_panels = (0, 1, 2, 3, 4, 9, 10)               # grey context shading only where it can't distort a colour map
+    for i, (ax, lab) in enumerate(zip(axs, labels)):
         ax.set_ylabel(lab, fontsize=8)
         ax.set_axisbelow(False)
         ax.grid(axis='x', which='major', color='grey', alpha=0.5, lw=0.5)
-        
         ax.axvline(ut([ev['t_peri']])[0], color='k', ls='--', lw=0.8)
         if ev['t_dB'] is not None:
             ax.axvline(ut([ev['t_dB']])[0], color='m', ls=':', lw=1.2)
+        if core is not None:
+            for x in core:
+                ax.axvline(x, color='0.35', ls='-.', lw=0.9)
+            if i in line_panels:
+                ax.axvspan(lo, core[0], color='0.85', alpha=0.5, lw=0, zorder=0)
+                ax.axvspan(core[1], hi, color='0.85', alpha=0.5, lw=0, zorder=0)
+    if core is not None:
+        for x0, x1 in ((lo, core[0]), (core[1], hi)):
+            axs[0].text(0.5 * (x0 + x1), 0.95, f"> {ev['alt_cut']:.0f} km", transform=axs[0].get_xaxis_transform(),
+                        ha='center', va='top', fontsize=7, color='0.3')
     for ax in axs[:-1]:
         ax.tick_params(labelbottom=False)
-    t_lo, t_hi = time_double(ev['trange'][0]), time_double(ev['trange'][1])
+
     axs[-1].set_xlim(ut([t_lo, t_hi]))
-    axs[-1].xaxis.set_major_locator(mdates.MinuteLocator())
-    axs[-1].xaxis.set_major_formatter(mdates.DateFormatter('%H%M'))
+    axs[-1].xaxis.set_major_locator(mdates.MinuteLocator(byminute=range(0, 60, 2)))
+    axs[-1].xaxis.set_minor_locator(mdates.MinuteLocator())
     axs[-1].xaxis.set_major_formatter(mdates.DateFormatter('%H%M'))
     axs[-1].set_xlabel(f"UT, {pd.to_datetime(t_lo, unit='s'):%Y %b %d}")
 
