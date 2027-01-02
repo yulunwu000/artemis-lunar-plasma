@@ -50,7 +50,7 @@ def _read_one(cdf, t_lo, t_hi):
     en = np.repeat(energy[:, en_ind].T[:, :, None], n_a, axis=2)  
     th = theta[:, :, an_ind].transpose(2, 0, 1)      
     ph = phi[:, :, an_ind].transpose(2, 0, 1) + dphi[:, None, None]
-    flux = np.where(good & (flux > 0) & (flux < 1e30), flux, np.nan)
+    flux = np.where(good & (flux >= 0) & (flux < 1e30), flux, np.nan)
     return {'t0': t0[keep], 't1': t1[keep], 'eflux': flux, 'energy': en, 'theta': th, 'phi': ph}
 
 
